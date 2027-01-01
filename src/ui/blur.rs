@@ -343,7 +343,16 @@ unsafe fn compile_shader(
 ) -> Result<glow::Shader, String> {
     unsafe {
         let shader = gl.create_shader(kind)?;
-        gl.shader_source(shader, source);
+        let version = eframe::egui_glow::ShaderVersion::get(gl);
+        let mut code = version.version_declaration().to_owned();
+        if version.is_embedded() {
+            code.push_str("precision highp float;\n");
+        }
+        if version.is_new_shader_interface() {
+            code.push_str("#define MODERN_GL 1\n");
+        }
+        code.push_str(source);
+        gl.shader_source(shader, &code);
         gl.compile_shader(shader);
         if gl.get_shader_compile_status(shader) {
             Ok(shader)
@@ -356,8 +365,13 @@ unsafe fn compile_shader(
 }
 
 const VERTEX_SHADER: &str = r#"
+#ifdef MODERN_GL
+in vec2 a_position;
+out vec2 v_uv;
+#else
 attribute vec2 a_position;
 varying vec2 v_uv;
+#endif
 void main() {
     v_uv = a_position * 0.5 + 0.5;
     gl_Position = vec4(a_position, 0.0, 1.0);
@@ -365,27 +379,33 @@ void main() {
 "#;
 
 const FRAGMENT_SHADER: &str = r#"
-precision highp float;
 uniform sampler2D u_source;
 uniform vec2 u_direction;
 uniform float u_weights[33];
 uniform int u_kernel_size;
+#ifdef MODERN_GL
+in vec2 v_uv;
+out vec4 frag_color;
+#else
 varying vec2 v_uv;
+#define frag_color gl_FragColor
+#define texture texture2D
+#endif
 void main() {
     if (u_kernel_size == 1) {
-        gl_FragColor = texture2D(u_source, v_uv);
+        frag_color = texture(u_source, v_uv);
         return;
     }
-    vec4 color = texture2D(u_source, v_uv) * u_weights[0];
+    vec4 color = texture(u_source, v_uv) * u_weights[0];
     for (int i = 1; i <= 32; i++) {
         if (i >= u_kernel_size) {
             break;
         }
         vec2 offset = u_direction * float(i);
-        color += texture2D(u_source, v_uv + offset) * u_weights[i];
-        color += texture2D(u_source, v_uv - offset) * u_weights[i];
+        color += texture(u_source, v_uv + offset) * u_weights[i];
+        color += texture(u_source, v_uv - offset) * u_weights[i];
     }
-    gl_FragColor = color;
+    frag_color = color;
 }
 "#;
 

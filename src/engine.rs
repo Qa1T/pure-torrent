@@ -24,10 +24,11 @@ use crate::peer::{
     PeerConnection,
 };
 use crate::picker::{BLOCK_SIZE, Picker};
-use crate::storage::{StateStore, Storage, recheck};
+use crate::storage::{StateStore, Storage, recheck, remove_if_present};
 use crate::torrent::{TorrentMeta, parse_magnet};
 use crate::tracker::{AnnounceStats, Tracker};
 
+pub(crate) const REMOVE_ERROR: &str = "Ошибка удаления";
 pub const TARGET_PEERS: usize = 25;
 pub const MAX_PEERS: usize = 60;
 pub const CONNECT_BATCH: usize = 6;
@@ -725,6 +726,9 @@ async fn engine_main(
     update_engine_snapshots(&inner, &actors);
     inner.ready.store(true, Ordering::Release);
 
+    // Удалённая раздача может ещё закрывать файлы. Ждём только при повторном
+    // добавлении того же хэша или при завершении работы.
+    let mut removing: HashMap<Hash20, JoinHandle<()>> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_wall = Instant::now();
@@ -736,6 +740,9 @@ async fn engine_main(
                 match command {
                     EngineCommand::AddMeta { meta, save_path, start_paused, sequential, magnet_uri, skip_files } => {
                         let hash = meta.info_hash;
+                        if let Some(task) = removing.remove(&hash) {
+                            let _ = task.await;
+                        }
                         if let Some(existing) = actors.lock().unwrap().get(&hash).cloned() {
                             if let Some(files) = skip_files {
                                 let _ = existing.command.send(TorrentCommand::SetSkip(files));
@@ -748,6 +755,9 @@ async fn engine_main(
                         }
                     }
                     EngineCommand::AddMagnet { info_hash, name, trackers, uri, save_path, skip_files, start_paused } => {
+                        if let Some(task) = removing.remove(&info_hash) {
+                            let _ = task.await;
+                        }
                         if let Some(existing) = actors.lock().unwrap().get(&info_hash).cloned() {
                             if let Some(files) = skip_files {
                                 let _ = existing.command.send(TorrentCommand::SetSkip(files));
@@ -772,7 +782,9 @@ async fn engine_main(
                                     remove_state: true,
                                     notify_trackers: true,
                                 });
-                                tasks.remove(&hash);
+                                if let Some(task) = tasks.remove(&hash) {
+                                    removing.insert(hash, task);
+                                }
                             }
                         }
                         save_engine_state(&ctx, &actors);
@@ -794,6 +806,7 @@ async fn engine_main(
                 }
             }
             _ = tick.tick() => {
+                removing.retain(|_, task| !task.is_finished());
                 ctx.dht_nodes.store(ctx.dht.as_ref().map_or(0, Dht::node_count), Ordering::Relaxed);
                 update_engine_snapshots(&inner, &actors);
                 save_counter += 1;
@@ -823,7 +836,7 @@ async fn engine_main(
         });
     }
     let stop_all = async {
-        for (_, task) in tasks.drain() {
+        for (_, task) in tasks.drain().chain(removing.drain()) {
             let _ = task.await;
         }
     };
@@ -1299,7 +1312,6 @@ struct TorrentActor {
     save_path: String,
     sequential: bool,
     skip_files: BTreeSet<usize>,
-    wanted_mask: Option<Vec<u8>>,
     wanted_size: u64,
     paused: bool,
     state: String,
@@ -1384,7 +1396,6 @@ impl TorrentActor {
             save_path: args.save_path,
             sequential: args.sequential,
             skip_files: args.skip_files,
-            wanted_mask: None,
             wanted_size: 0,
             paused: args.start_paused,
             state: state.into(),
@@ -1443,7 +1454,7 @@ impl TorrentActor {
 
     async fn run(mut self) {
         if self.meta.is_some() {
-            self.init_from_meta().await;
+            self.init_from_meta(false).await;
         } else if !self.paused {
             self.start_activities();
         }
@@ -1469,23 +1480,20 @@ impl TorrentActor {
     async fn handle_command(&mut self, command: TorrentCommand) {
         match command {
             TorrentCommand::Pause => self.pause().await,
-            TorrentCommand::Resume => self.resume(),
+            TorrentCommand::Resume => self.resume().await,
             TorrentCommand::Sequential(on) => {
                 self.sequential = on;
                 if let Some(picker) = &mut self.picker {
                     picker.set_sequential(on);
                 }
             }
-            TorrentCommand::SetSkip(files) => self.set_skip_files(files),
+            TorrentCommand::SetSkip(files) => self.set_skip_files(files).await,
             TorrentCommand::Recheck => self.force_recheck().await,
             TorrentCommand::AddPeers(addrs) => self.add_addrs(addrs),
             TorrentCommand::Wake => {
                 self.activities.abort_all();
                 self.close_peers();
                 self.started_once = false;
-                if self.meta.is_some() && !self.paused {
-                    self.announce_now("");
-                }
                 self.start_activities();
             }
             TorrentCommand::AttachIncoming(connection, addr) => {
@@ -1575,8 +1583,15 @@ impl TorrentActor {
                 self.drive(&key);
             }
             PeerEvent::Interested { key, interested } => {
+                // При свободном слоте не ждём следующей ротации через 12 секунд.
+                let available = interested
+                    && self.peers.values().filter(|p| !p.we_choke).count() < UNCHOKE_SLOTS;
                 if let Some(peer) = self.peers.get_mut(&key) {
                     peer.interested_in_us = interested;
+                    if available && peer.we_choke {
+                        peer.we_choke = false;
+                        let _ = peer.command.send(PeerCommand::Choke(false));
+                    }
                 }
             }
             PeerEvent::Have { key, piece } => {
@@ -1756,23 +1771,17 @@ impl TorrentActor {
         }
     }
 
-    fn compute_wanted(&mut self) {
-        let Some(meta) = &self.meta else { return };
-        let (mask, size) = wanted_for(meta, &self.skip_files);
-        self.wanted_mask = mask;
-        self.wanted_size = size;
-    }
-
-    async fn init_from_meta(&mut self) {
+    async fn init_from_meta(&mut self, force: bool) {
         let Some(meta) = self.meta.clone() else {
             return;
         };
         self.state = STATE_CHECKING.into();
-        {
-            let mut shared = self.shared.lock().unwrap();
-            shared.check_progress = (0, 1);
-            shared.snapshot.progress = 0.0;
-        }
+        self.error.clear();
+        self.picker = None;
+        self.storage = None;
+        self.state_dirty = false;
+        self.shared.lock().unwrap().check_progress = (0, 1);
+        self.update_shared();
         let storage = Arc::new(Storage::new(
             &self.save_path,
             meta.clone(),
@@ -1781,50 +1790,24 @@ impl TorrentActor {
         self.storage = Some(storage.clone());
         let mut picker = Picker::new(meta.num_pieces, meta.piece_length, meta.total_size);
         picker.set_sequential(self.sequential);
-        self.compute_wanted();
-        if let Some(mask) = &self.wanted_mask {
-            picker.set_wanted(Some(mask));
-        }
+        let (wanted, size, boundary) = wanted_for(&meta, &self.skip_files);
+        self.wanted_size = size;
+        picker.set_selection(wanted.as_deref(), boundary);
         let store = self.ctx.state_store.clone();
         let hash = self.hash_hex.clone();
         let disk_meta = meta.clone();
         let disk_storage = storage.clone();
-        let wanted = self.wanted_mask.clone();
         let shared = self.shared.clone();
-        let checked = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-            let saved = store.load(&hash, &disk_meta);
-            if let Some(saved) = saved {
-                if disk_storage.files_exist_with_size() {
-                    return Ok(saved);
-                }
-                if !disk_storage.any_file_exists() {
-                    return Ok(vec![0; disk_meta.num_pieces.div_ceil(8)]);
-                }
-                let bf = recheck(
-                    &disk_meta,
-                    &disk_storage,
-                    Some(&saved),
-                    wanted.as_deref(),
-                    |cur, total| {
-                        let mut shared = shared.lock().unwrap();
-                        shared.check_progress = (cur, total);
-                        shared.snapshot.progress = if total == 0 {
-                            0.0
-                        } else {
-                            cur as f64 / total as f64
-                        };
-                    },
-                )
-                .map_err(|e| e.0)?;
-                return Ok(bf.as_bytes().to_vec());
+        let checked = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool), String> {
+            if !force && let Some(saved) = store.load(&hash, &disk_storage) {
+                return Ok((saved, false));
             }
             if !disk_storage.any_file_exists() {
-                return Ok(vec![0; disk_meta.num_pieces.div_ceil(8)]);
+                return Ok((vec![0; disk_meta.num_pieces.div_ceil(8)], false));
             }
             let bf = recheck(
                 &disk_meta,
                 &disk_storage,
-                None,
                 wanted.as_deref(),
                 |cur, total| {
                     let mut shared = shared.lock().unwrap();
@@ -1837,21 +1820,17 @@ impl TorrentActor {
                 },
             )
             .map_err(|e| e.0)?;
-            Ok(bf.as_bytes().to_vec())
+            Ok((bf.as_bytes().to_vec(), true))
         })
         .await;
-        let bitfield = match checked {
+        let (bitfield, needs_save) = match checked {
             Ok(Ok(bitfield)) => bitfield,
             Ok(Err(error)) => {
-                self.state = STATE_ERROR.into();
-                self.error = format!("проверка: {error}");
-                self.update_shared();
+                self.disk_error(format!("проверка: {error}"));
                 return;
             }
             Err(error) => {
-                self.state = STATE_ERROR.into();
-                self.error = format!("проверка: {error}");
-                self.update_shared();
+                self.disk_error(format!("проверка: {error}"));
                 return;
             }
         };
@@ -1862,30 +1841,43 @@ impl TorrentActor {
             }
         }
         self.picker = Some(picker);
-        self.save_piece_state().await;
         if self.paused {
-            self.state = STATE_PAUSED.into();
-        } else {
-            self.state = if self.picker.as_ref().unwrap().is_complete() {
-                STATE_SEEDING.into()
-            } else {
-                STATE_DOWNLOADING.into()
-            };
-            self.start_activities();
-            self.announce_now("started");
+            storage.close();
         }
+        self.state_dirty = needs_save;
+        self.save_piece_state().await;
+        self.state = if self.paused {
+            STATE_PAUSED
+        } else if self.picker.as_ref().unwrap().is_complete() {
+            STATE_SEEDING
+        } else {
+            STATE_DOWNLOADING
+        }
+        .into();
         self.update_shared();
+        self.start_activities();
+        // Пир мог прислать bitfield до того, как magnet получил метаданные.
+        for key in self.peers.keys().cloned().collect::<Vec<_>>() {
+            self.drive(&key);
+        }
     }
 
-    async fn save_piece_state(&self) {
-        let (Some(meta), Some(picker)) = (&self.meta, &self.picker) else {
+    async fn save_piece_state(&mut self) {
+        if !self.state_dirty {
+            return;
+        }
+        let (Some(storage), Some(picker)) = (self.storage.clone(), &self.picker) else {
             return;
         };
         let store = self.ctx.state_store.clone();
         let hash = self.hash_hex.clone();
-        let meta = meta.clone();
         let bitfield = picker.have_bits().to_vec();
-        let _ = tokio::task::spawn_blocking(move || store.save(&hash, &bitfield, &meta)).await;
+        self.last_state_save = Instant::now();
+        match tokio::task::spawn_blocking(move || store.save(&hash, &bitfield, &storage)).await {
+            Ok(Ok(())) => self.state_dirty = false,
+            Ok(Err(e)) => self.ctx.event(format!("Ошибка сохранения докачки: {e}")),
+            Err(e) => self.ctx.event(format!("Ошибка сохранения докачки: {e}")),
+        }
     }
 
     fn start_activities(&mut self) {
@@ -1949,13 +1941,11 @@ impl TorrentActor {
         match tokio::task::spawn_blocking(move || disk.write(offset, &write_data)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                self.state = STATE_ERROR.into();
-                self.error = format!("запись: {error}");
+                self.disk_error(format!("запись: {error}"));
                 return;
             }
             Err(error) => {
-                self.state = STATE_ERROR.into();
-                self.error = format!("запись: {error}");
+                self.disk_error(format!("запись: {error}"));
                 return;
             }
         }
@@ -1984,12 +1974,10 @@ impl TorrentActor {
                     ));
                 }
                 Ok(Err(error)) => {
-                    self.state = STATE_ERROR.into();
-                    self.error = format!("проверка: {error}");
+                    self.disk_error(format!("проверка: {error}"));
                 }
                 Err(error) => {
-                    self.state = STATE_ERROR.into();
-                    self.error = format!("проверка: {error}");
+                    self.disk_error(format!("проверка: {error}"));
                 }
             }
         }
@@ -2025,10 +2013,12 @@ impl TorrentActor {
             ));
             return;
         }
+        self.state = STATE_SEEDING.into();
+        self.save_piece_state().await;
+        self.update_shared();
         self.announce_now("completed");
         self.ctx
             .event(format!("Загрузка завершена: {}", self.name()));
-        self.state = STATE_SEEDING.into();
         if let Some(dht) = &self.ctx.dht {
             if !self.meta.as_ref().is_some_and(|m| m.private) {
                 let dht = dht.clone();
@@ -2127,19 +2117,19 @@ impl TorrentActor {
                     }
                     match TorrentMeta::from_info_bytes(&data) {
                         Ok(mut meta) if meta.info_hash == self.info_hash => {
-                            let _ = fs::write(
+                            meta.trackers.clone_from(&self.magnet_trackers);
+                            if let Err(e) = fs::write(
                                 self.ctx
                                     .torrents_dir
                                     .join(format!("{}.torrent", self.hash_hex)),
                                 meta.to_torrent_bytes(),
-                            );
-                            if !self.magnet_trackers.is_empty() {
-                                meta.trackers = self.magnet_trackers.clone();
+                            ) {
+                                self.ctx.event(format!("Ошибка сохранения .torrent: {e}"));
                             }
                             self.display_name = Some(meta.name.clone());
                             self.meta = Some(Arc::new(meta));
                             self.reset_metadata_fetch();
-                            self.init_from_meta().await;
+                            self.init_from_meta(false).await;
                         }
                         Ok(_) => self.reset_metadata_fetch(),
                         Err(error) => {
@@ -2200,118 +2190,61 @@ impl TorrentActor {
         self.update_shared();
     }
 
-    fn resume(&mut self) {
+    async fn resume(&mut self) {
         if !self.paused || self.stopping {
             return;
         }
         self.paused = false;
-        self.started_once = false;
-        if self.meta.is_none() {
-            self.state = STATE_METADATA.into();
+        if self.meta.is_some() {
+            self.init_from_meta(!self.error.is_empty()).await;
         } else {
-            self.state = if self.picker.as_ref().is_some_and(Picker::is_complete) {
-                STATE_SEEDING.into()
-            } else {
-                STATE_DOWNLOADING.into()
-            };
-            self.announce_now("started");
+            self.state = STATE_METADATA.into();
+            self.update_shared();
+            self.start_activities();
         }
-        self.start_activities();
-        self.update_shared();
     }
 
-    fn set_skip_files(&mut self, files: Vec<usize>) {
-        let selected: BTreeSet<usize> = files.into_iter().collect();
-        if selected == self.skip_files {
+    async fn set_skip_files(&mut self, files: Vec<usize>) {
+        let selected = files.into_iter().collect();
+        if self.skip_files == selected {
             return;
         }
-        self.skip_files = selected.clone();
-        self.compute_wanted();
-        if let Some(meta) = &self.meta {
-            self.storage = Some(Arc::new(Storage::new(
-                &self.save_path,
-                meta.clone(),
-                selected,
-            )));
+        self.skip_files = selected;
+        if self.meta.is_some() {
+            self.force_recheck().await;
+        } else {
+            self.update_shared();
         }
-        let mut completed = None;
-        if let Some(picker) = &mut self.picker {
-            let have = picker.have_bits().to_vec();
-            picker.set_wanted(self.wanted_mask.as_deref());
-            picker.set_bitfield(&have);
-            completed = Some(picker.is_complete());
-        }
-        if let Some(completed) = completed {
-            self.close_peers();
-            if !self.paused
-                && ![STATE_ERROR, STATE_CHECKING, STATE_METADATA].contains(&self.state.as_str())
-            {
-                self.state = if completed {
-                    STATE_SEEDING.into()
-                } else {
-                    STATE_DOWNLOADING.into()
-                };
-            }
-        }
-        self.state_dirty = true;
-        self.update_shared();
     }
 
     async fn force_recheck(&mut self) {
-        let (Some(meta), Some(storage)) = (self.meta.clone(), self.storage.clone()) else {
+        if self.meta.is_none() {
             return;
-        };
+        }
         self.activities.abort_all();
         self.close_peers();
         self.started_once = false;
-        self.state = STATE_CHECKING.into();
-        let wanted = self.wanted_mask.clone();
-        let shared = self.shared.clone();
-        let checked = tokio::task::spawn_blocking(move || {
-            recheck(&meta, &storage, None, wanted.as_deref(), |cur, total| {
-                let mut shared = shared.lock().unwrap();
-                shared.check_progress = (cur, total);
-                shared.snapshot.progress = if total == 0 {
-                    0.0
-                } else {
-                    cur as f64 / total as f64
-                };
-            })
-            .map(|bf| bf.as_bytes().to_vec())
-            .map_err(|e| e.0)
-        })
-        .await;
-        match checked {
-            Ok(Ok(bitfield)) => {
-                if let Some(picker) = &mut self.picker {
-                    picker.set_bitfield(&bitfield);
-                }
-                self.save_piece_state().await;
-                if self.paused {
-                    self.state = STATE_PAUSED.into();
-                } else {
-                    self.state = if self.picker.as_ref().is_some_and(Picker::is_complete) {
-                        STATE_SEEDING.into()
-                    } else {
-                        STATE_DOWNLOADING.into()
-                    };
-                    self.start_activities();
-                    self.announce_now("started");
-                }
-            }
-            Ok(Err(error)) => {
-                self.state = STATE_ERROR.into();
-                self.error = format!("проверка: {error}");
-            }
-            Err(error) => {
-                self.state = STATE_ERROR.into();
-                self.error = format!("проверка: {error}");
-            }
+        self.init_from_meta(true).await;
+    }
+
+    fn disk_error(&mut self, message: String) {
+        self.activities.abort_all();
+        self.close_peers();
+        self.started_once = false;
+        if let Some(storage) = &self.storage {
+            storage.close();
         }
+        self.paused = true;
+        self.state = STATE_ERROR.into();
+        self.error = message;
+        self.state_dirty = false;
+        self.dl_rate = 0;
+        self.ul_rate = 0;
         self.update_shared();
     }
 
     fn close_peers(&mut self) {
+        self.reset_metadata_fetch();
         for (_, peer) in self.peers.drain() {
             if let Some(picker) = &mut self.picker {
                 picker.peer_gone(peer.bitfield.as_deref());
@@ -2329,7 +2262,6 @@ impl TorrentActor {
         self.activities.abort_all();
         self.close_peers();
         if notify_trackers {
-            let mut announces = JoinSet::new();
             for url in self.trackers() {
                 let mut tracker = Tracker::new(
                     url,
@@ -2339,29 +2271,46 @@ impl TorrentActor {
                     self.ctx.tracker_key,
                 );
                 let stats = self.announce_stats();
-                announces.spawn(async move {
+                tokio::spawn(async move {
                     let _ =
                         timeout(Duration::from_secs(5), tracker.announce("stopped", stats)).await;
                 });
             }
-            while announces.join_next().await.is_some() {}
         }
-        self.save_piece_state().await;
+        let mut failures = Vec::new();
+        if !remove_state {
+            self.save_piece_state().await;
+        }
         if let Some(storage) = &self.storage {
             storage.flush();
             if delete_files {
                 let storage = storage.clone();
-                let _ = tokio::task::spawn_blocking(move || storage.delete_files()).await;
+                match tokio::task::spawn_blocking(move || storage.delete_files()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => failures.push(e.to_string()),
+                    Err(e) => failures.push(e.to_string()),
+                }
             }
             storage.close();
         }
         if remove_state {
-            let _ = fs::remove_file(
-                self.ctx
-                    .torrents_dir
-                    .join(format!("{}.torrent", self.hash_hex)),
-            );
-            self.ctx.state_store.remove(&self.hash_hex);
+            let path = self
+                .ctx
+                .torrents_dir
+                .join(format!("{}.torrent", self.hash_hex));
+            if let Err(e) = remove_if_present(&path) {
+                failures.push(format!("{}: {e}", path.display()));
+            }
+            if let Err(e) = self.ctx.state_store.remove(&self.hash_hex) {
+                failures.push(format!("состояние докачки: {e}"));
+            }
+        }
+        if !failures.is_empty() {
+            self.ctx.event(format!(
+                "{REMOVE_ERROR} «{}»: {}",
+                self.name(),
+                failures.join("\n")
+            ));
         }
         self.state = STATE_STOPPED.into();
         self.update_shared();
@@ -2425,8 +2374,6 @@ impl TorrentActor {
             }
         }
         if self.state_dirty && now.duration_since(self.last_state_save) > Duration::from_secs(10) {
-            self.last_state_save = now;
-            self.state_dirty = false;
             self.save_piece_state().await;
         }
         self.update_shared();
@@ -2474,7 +2421,8 @@ impl TorrentActor {
     }
 
     fn announce_stats(&self) -> AnnounceStats {
-        let left = (self.wanted_size.max(0))
+        let left = self
+            .wanted_size
             .saturating_sub(self.picker.as_ref().map(Picker::bytes_done).unwrap_or(0));
         AnnounceStats {
             uploaded: self.uploaded,
@@ -2484,11 +2432,7 @@ impl TorrentActor {
     }
 
     fn update_shared(&mut self) {
-        let size = if self.wanted_size != 0 {
-            self.wanted_size
-        } else {
-            self.total_size()
-        };
+        let size = self.wanted_size;
         let done = self.picker.as_ref().map(Picker::bytes_done).unwrap_or(0);
         let mut progress = if size == 0 {
             0.0
@@ -2565,9 +2509,13 @@ impl TorrentActor {
     }
 }
 
-fn wanted_for(meta: &TorrentMeta, skip: &BTreeSet<usize>) -> (Option<Vec<u8>>, u64) {
+fn wanted_for(
+    meta: &TorrentMeta,
+    skip: &BTreeSet<usize>,
+) -> (Option<Vec<u8>>, u64, HashMap<u32, u64>) {
+    let mut boundary = HashMap::new();
     if skip.is_empty() {
-        return (None, meta.total_size);
+        return (None, meta.total_size, boundary);
     }
     let mut mask = vec![0u8; meta.num_pieces.div_ceil(8)];
     let mut size = 0;
@@ -2580,9 +2528,17 @@ fn wanted_for(meta: &TorrentMeta, skip: &BTreeSet<usize>) -> (Option<Vec<u8>>, u
         let last = (file.offset + file.length - 1) / meta.piece_length;
         for piece in first..=last.min(meta.num_pieces.saturating_sub(1) as u64) {
             mask[(piece >> 3) as usize] |= 0x80 >> (piece & 7);
+            if piece == first || piece == last {
+                let start = piece * meta.piece_length;
+                let len = meta.piece_size(piece as usize);
+                let overlap = (file.offset + file.length).min(start + len) - file.offset.max(start);
+                if overlap < len {
+                    *boundary.entry(piece as u32).or_default() += overlap;
+                }
+            }
         }
     }
-    (Some(mask), size)
+    (Some(mask), size, boundary)
 }
 
 async fn tracker_loop(
@@ -3248,8 +3204,9 @@ mod tests {
             false,
             vec![],
         );
-        let (mask, size) = wanted_for(&meta, &BTreeSet::from([1]));
+        let (mask, size, boundary) = wanted_for(&meta, &BTreeSet::from([1]));
         assert_eq!(size, 300);
+        assert_eq!(boundary, HashMap::from([(1, 50), (3, 50)]));
         assert_eq!(mask.unwrap(), [0b1101_1000]);
     }
 
@@ -3274,6 +3231,29 @@ mod tests {
         wait_for(5, || restored.is_ready());
         assert!(snapshot(&restored, &hash).is_some());
         restored.stop();
+    }
+
+    #[test]
+    fn one_tracker_request_on_start() {
+        let temp = TempDir::new();
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (path, _, _) = make_fixture(&temp.0, listener.local_addr().unwrap().port());
+        let engine = configured_engine(temp.0.join("state"), free_port());
+        engine
+            .add_torrent_file(&path, Some(temp.0.clone()), None)
+            .unwrap();
+        engine.start();
+        let mut first = None;
+        wait_for(5, || {
+            first = listener.accept().ok();
+            first.is_some()
+        });
+        thread::sleep(Duration::from_millis(500));
+        let second = listener.accept();
+        drop(first);
+        engine.stop();
+        assert_eq!(second.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]
@@ -3409,7 +3389,9 @@ mod tests {
         let seed_port = free_port();
         let leech_port = free_port();
         let magnet_port = free_port();
-        let ports = Arc::new(Mutex::new(vec![seed_port, leech_port, magnet_port]));
+        // Один сид: magnet должен продолжить загрузку по существующему
+        // соединению, не дожидаясь следующего запроса к трекеру.
+        let ports = Arc::new(Mutex::new(vec![seed_port]));
         let (tracker_port, tracker_stop, tracker_thread) = start_tracker(ports);
         let (torrent_path, meta, files) = make_fixture(&temp.0, tracker_port);
         let seed = configured_engine(temp.0.join("s_seed"), seed_port);
@@ -3455,13 +3437,17 @@ mod tests {
         wait_for(60, || {
             snapshot(&magnet, &magnet_hash).is_some_and(|s| s.state != STATE_METADATA)
         });
-        wait_for(90, || {
-            snapshot(&magnet, &magnet_hash).is_some_and(|s| s.progress >= 1.0)
+        wait_for(40, || {
+            snapshot(&magnet, &magnet_hash).is_some_and(|s| s.state == STATE_SEEDING)
         });
         for (path, data) in &files {
             assert_eq!(fs::read(magnet_dir.join("pack").join(path)).unwrap(), *data);
         }
-        assert!(magnet.torrent_file_path(&magnet_hash).is_some());
+        let saved = fs::read(magnet.torrent_file_path(&magnet_hash).unwrap()).unwrap();
+        assert_eq!(
+            TorrentMeta::from_bytes(&saved).unwrap().trackers,
+            meta.trackers
+        );
 
         let skip_dir = temp.0.join("skip");
         let skip = configured_engine(temp.0.join("s_skip"), free_port());
@@ -3526,5 +3512,150 @@ mod tests {
         seed.stop();
         tracker_stop.store(true, Ordering::Relaxed);
         let _ = tracker_thread.join();
+    }
+    #[test]
+    fn selective_progress_counts_only_selected_bytes() {
+        let temp = TempDir::new();
+        let (path, _, _) = make_fixture_from_files(
+            &temp.0,
+            free_port(),
+            vec![("a".into(), vec![1; 32767]), ("b".into(), vec![2; 2])],
+        );
+        fs::write(temp.0.join("pack/b"), [2]).unwrap();
+        let engine = configured_engine(temp.0.join("state"), free_port());
+        let hash = engine
+            .add_torrent_file_with_pause(&path, Some(temp.0.clone()), Some(vec![0]), true)
+            .unwrap();
+        engine.start();
+        wait_for(5, || snapshot(&engine, &hash).is_some_and(|s| s.done > 0));
+        let s = snapshot(&engine, &hash).unwrap();
+        engine.stop();
+        assert_eq!((s.done, s.size, s.progress), (1, 2, 0.5));
+    }
+
+    #[test]
+    fn restart_rechecks_changed_contents_of_same_size() {
+        let temp = TempDir::new();
+        let (path, meta, files) = make_fixture(&temp.0, free_port());
+        let state = temp.0.join("state");
+        let engine = configured_engine(state.clone(), free_port());
+        let hash = engine
+            .add_torrent_file_with_pause(&path, Some(temp.0.clone()), None, true)
+            .unwrap();
+        engine.start();
+        wait_for(5, || {
+            snapshot(&engine, &hash).is_some_and(|s| s.done == meta.total_size)
+        });
+        engine.stop();
+        let file = temp.0.join("pack/a.bin");
+        fs::write(&file, vec![0; files[0].1.len()]).unwrap();
+        // Не зависим от точности часов файловой системы.
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        let restored = configured_engine(state, free_port());
+        restored.start();
+        wait_for(5, || snapshot(&restored, &hash).is_some_and(|s| s.done > 0));
+        let s = snapshot(&restored, &hash).unwrap();
+        restored.stop();
+        assert_eq!(s.done, meta.total_size - 3 * meta.piece_length);
+        assert!(s.progress < 1.0);
+    }
+
+    #[test]
+    fn immediate_readd_keeps_metadata_with_unresponsive_tracker() {
+        let temp = TempDir::new();
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let (path, meta, _) = make_fixture(&temp.0, listener.local_addr().unwrap().port());
+        let engine = configured_engine(temp.0.join("state"), free_port());
+        let add = || {
+            engine
+                .add_torrent_file_with_pause(&path, Some(temp.0.clone()), None, true)
+                .unwrap()
+        };
+        let hash = add();
+        engine.start();
+        wait_for(5, || snapshot(&engine, &hash).is_some_and(|s| s.done > 0));
+        engine.remove(&hash, false);
+        add();
+        engine.resume(&hash);
+        wait_for(4, || {
+            snapshot(&engine, &hash).is_some_and(|s| s.state == STATE_SEEDING)
+        });
+        drop(listener);
+        engine.stop();
+        let saved = fs::read(engine.torrent_file_path(&hash).unwrap()).unwrap();
+        assert_eq!(
+            TorrentMeta::from_bytes(&saved).unwrap().info_hash,
+            meta.info_hash
+        );
+        assert!(engine.inner.state_store.path_for(&hash).exists());
+    }
+
+    #[test]
+    fn removal_preserves_excluded_files_and_reports_failures() {
+        let temp = TempDir::new();
+        let (path, _, files) = make_fixture(&temp.0, free_port());
+        let engine = configured_engine(temp.0.join("state"), free_port());
+        let hash = engine
+            .add_torrent_file_with_pause(&path, Some(temp.0.clone()), Some(vec![1]), true)
+            .unwrap();
+        engine.start();
+        wait_for(5, || snapshot(&engine, &hash).is_some_and(|s| s.done > 0));
+        let blocked = temp.0.join("pack/c.txt");
+        fs::remove_file(&blocked).unwrap();
+        fs::create_dir(&blocked).unwrap();
+        engine.remove(&hash, true);
+        engine.stop();
+        assert!(
+            engine
+                .events()
+                .iter()
+                .any(|e| e.starts_with(REMOVE_ERROR) && e.contains("c.txt"))
+        );
+        assert!(!temp.0.join("pack/a.bin").exists());
+        assert_eq!(fs::read(temp.0.join("pack/sub/b.bin")).unwrap(), files[1].1);
+    }
+
+    #[test]
+    fn resume_after_write_failure_rebuilds_requests() {
+        let temp = TempDir::new();
+        let seed_port = free_port();
+        let (port, stop, tracker) = start_tracker(Arc::new(Mutex::new(vec![seed_port])));
+        let (path, _, files) = make_fixture(&temp.0, port);
+        let seed = configured_engine(temp.0.join("seed"), seed_port);
+        let hash = seed
+            .add_torrent_file(&path, Some(temp.0.clone()), None)
+            .unwrap();
+        seed.start();
+        wait_for(5, || {
+            snapshot(&seed, &hash).is_some_and(|s| s.state == STATE_SEEDING)
+        });
+        let dest = temp.0.join("download");
+        fs::write(&dest, b"not a directory").unwrap();
+        let leech = configured_engine(temp.0.join("leech"), free_port());
+        leech
+            .add_torrent_file(&path, Some(dest.clone()), None)
+            .unwrap();
+        leech.start();
+        wait_for(35, || {
+            snapshot(&leech, &hash)
+                .is_some_and(|s| s.state == STATE_ERROR && s.paused && !s.error.is_empty())
+        });
+        fs::remove_file(&dest).unwrap();
+        leech.resume(&hash);
+        wait_for(35, || {
+            snapshot(&leech, &hash).is_some_and(|s| s.state == STATE_SEEDING && s.error.is_empty())
+        });
+        leech.stop();
+        seed.stop();
+        stop.store(true, Ordering::Relaxed);
+        tracker.join().unwrap();
+        for (file, data) in files {
+            assert_eq!(fs::read(dest.join("pack").join(file)).unwrap(), data);
+        }
     }
 }

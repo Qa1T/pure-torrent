@@ -408,7 +408,15 @@ impl MainWindow {
         self.debug = self.engine.debug_states();
         self.selected
             .retain(|hash| self.snapshots.iter().any(|snapshot| &snapshot.hash == hash));
-        if let Some(event) = self.engine.events().into_iter().last() {
+        for event in self.engine.events() {
+            if event.starts_with(crate::engine::REMOVE_ERROR) {
+                self.error_dialog_closing = false;
+                let message = self.error_dialog.get_or_insert_with(String::new);
+                if !message.is_empty() {
+                    message.push('\n');
+                }
+                message.push_str(&event);
+            }
             self.status = event;
         }
         self.last_refresh = Instant::now();
@@ -1221,7 +1229,7 @@ impl MainWindow {
         let percent = if snapshot.state == STATE_METADATA {
             "—".into()
         } else {
-            format!("{}%", (snapshot.progress * 100.0).round() as u32)
+            format!("{}%", (snapshot.progress * 100.0).floor() as u32)
         };
         let galley =
             ui.painter()
@@ -2473,7 +2481,7 @@ impl MainWindow {
         let closing = self.error_dialog_closing;
         let mut open = true;
         let mut dismiss = false;
-        eframe::egui::Window::new("Не удалось добавить")
+        eframe::egui::Window::new("Ошибка операции")
             .title_bar(false)
             .anchor(eframe::egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .open(&mut open)

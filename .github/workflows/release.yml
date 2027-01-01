@@ -84,7 +84,13 @@ jobs:
             esac
             VER="$major.$minor.$patch"
           fi
-          sed -i "0,/^version = /s//version = \"$VER\"/" Cargo.toml
+          awk -v version="$VER" '
+            !updated && /^version = / { $0 = "version = \"" version "\""; updated = 1 }
+            { print }
+            END { if (!updated) exit 1 }
+          ' Cargo.toml > Cargo.toml.tmp
+          mv Cargo.toml.tmp Cargo.toml
+          cargo metadata --no-deps --format-version 1 > /dev/null
           echo "VERSION=$VER" >> "$GITHUB_ENV"
           echo "Следующая версия: v$VER"
 

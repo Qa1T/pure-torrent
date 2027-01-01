@@ -112,6 +112,8 @@ pub struct Picker {
     wanted_count: usize,
     have_count: usize,
     have_bytes: u64,
+    /// Объём выбранных данных в кусках на границах файлов.
+    boundary_bytes: HashMap<u32, u64>,
     pub avail: Vec<u32>,
     blocks_per: Vec<u32>,
     /// piece → полученные блоки
@@ -150,6 +152,7 @@ impl Picker {
             wanted_count: num_pieces,
             have_count: 0,
             have_bytes: 0,
+            boundary_bytes: HashMap::new(),
             avail: vec![0; num_pieces],
             blocks_per,
             done: BTreeMap::new(),
@@ -171,6 +174,11 @@ impl Picker {
 
     /// Маска нужных кусков (bitfield, 1 = качаем). Звать до set_bitfield.
     pub fn set_wanted(&mut self, mask: Option<&[u8]>) {
+        self.set_selection(mask, HashMap::new());
+    }
+
+    pub(crate) fn set_selection(&mut self, mask: Option<&[u8]>, boundary_bytes: HashMap<u32, u64>) {
+        self.boundary_bytes = boundary_bytes;
         self.wanted = mask.map(Bitfield::from_bytes);
         self.wanted_count = (0..self.num_pieces)
             .filter(|&i| self.wanted_piece(i))
@@ -199,10 +207,21 @@ impl Picker {
         self.have_count >= self.wanted_count
     }
 
+    fn selected_bytes(&self, p: u32) -> u64 {
+        self.boundary_bytes
+            .get(&p)
+            .copied()
+            .unwrap_or_else(|| self.piece_size(p))
+    }
+
     pub fn bytes_done(&self) -> u64 {
         self.done
             .iter()
             .fold(self.have_bytes, |total, (&p, blocks)| {
+                // Граничные куски учитываются после проверки хэша целиком.
+                if self.boundary_bytes.contains_key(&p) {
+                    return total;
+                }
                 blocks
                     .iter()
                     .fold(total, |total, &b| total + u64::from(self.block_size(p, b)))
@@ -241,7 +260,7 @@ impl Picker {
         self.want_bits.unset(p as usize);
         if self.wanted_piece(p as usize) {
             self.have_count += 1;
-            self.have_bytes += self.piece_size(p);
+            self.have_bytes += self.selected_bytes(p);
         }
         self.done.remove(&p);
         self.req.remove(&p);
@@ -252,7 +271,7 @@ impl Picker {
             self.have.unset(p as usize);
             if self.wanted_piece(p as usize) {
                 self.have_count -= 1;
-                self.have_bytes -= self.piece_size(p);
+                self.have_bytes -= self.selected_bytes(p);
             }
         }
         self.want_bits.set(p as usize);
@@ -270,7 +289,7 @@ impl Picker {
             if self.have.get(i) {
                 if self.wanted_piece(i) {
                     self.have_count += 1;
-                    self.have_bytes += self.piece_size(i as u32);
+                    self.have_bytes += self.selected_bytes(i as u32);
                 }
             } else {
                 want.set(i);
