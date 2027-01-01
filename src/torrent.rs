@@ -460,9 +460,10 @@ pub fn parse_magnet(
         .iter()
         .find(|(k, _)| k == "dn")
         .map(|(_, v)| v.clone());
+    let mut seen = BTreeSet::new();
     let trackers = params
         .iter()
-        .filter(|(k, v)| k == "tr" && !v.is_empty())
+        .filter(|(k, v)| k == "tr" && !v.is_empty() && seen.insert(v))
         .map(|(_, v)| v.clone())
         .collect();
     Ok((info_hash, name, trackers))
@@ -906,7 +907,7 @@ mod tests {
     fn parse_magnet_hex_base32_and_params() {
         let hex = "123456789abcdef0112233445566778899aabbcc";
         let uri = format!(
-            "  magnet:?xt=urn:btih:{hex}&dn=My+Torrent+1&tr=udp%3A%2F%2Ftracker%3A80&tr=&xt=ignored"
+            "  magnet:?xt=urn:btih:{hex}&dn=My+Torrent+1&tr=udp%3A%2F%2Ftracker%3A80&tr=udp://tracker:80&tr=&xt=ignored"
         );
         let (hash, name, trackers) = parse_magnet(&uri).unwrap();
         assert_eq!(hash, Some(HASH));

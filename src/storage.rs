@@ -230,76 +230,92 @@ impl Storage {
         let Some(&expected) = self.meta.pieces.get(p as usize) else {
             return Ok(false);
         };
-        let data = self.read(self.piece_offset(p), size as usize)?;
+        // read() дополняет короткие файлы нулями. При проверке важны реальные байты.
+        let start = self.piece_offset(p);
+        let end = start + size;
+        let mut pos = start;
+        while pos < end {
+            let Some((path, length, offset)) = self.file_at(pos) else {
+                return Ok(false);
+            };
+            let next = end.min(offset + length);
+            if next <= pos || file_len(path) < next - offset {
+                return Ok(false);
+            }
+            pos = next;
+        }
+        let data = self.read(start, size as usize)?;
         Ok(sha1(&data) == expected)
     }
 
-    pub fn delete_files(&self) {
-        self.close();
+    // Быстрое восстановление допустимо только для того же набора файлов на диске.
+    // Граничные куски зависят и от исключённых файлов.
+    fn disk_state(&self) -> Option<serde_json::Value> {
+        let mut stamps = Vec::with_capacity(self.files.len());
         for (path, _, _) in &self.files {
-            if path.is_file() {
-                let _ = fs::remove_file(path);
+            match fs::metadata(path) {
+                Ok(m) if m.is_file() => stamps.push(Some((m.len(), m.modified().ok()?))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => stamps.push(None),
+                _ => return None,
             }
         }
-        // убрать опустевшие каталоги файлов внутри save_path, начиная с вложенных
-        let mut dirs: Vec<PathBuf> = self
-            .files
-            .iter()
-            .filter_map(|(p, _, _)| p.parent().map(Path::to_path_buf))
-            .collect();
-        dirs.sort();
-        dirs.dedup();
-        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-        for dir in dirs {
+        serde_json::to_value((&self.save_path, &self.skip, stamps)).ok()
+    }
+
+    pub fn delete_files(&self) -> Result<(), StorageError> {
+        self.close();
+        let mut dirs = BTreeSet::new();
+        let mut failures = Vec::new();
+        for (i, (path, _, _)) in self.files.iter().enumerate() {
+            if self.skip.contains(&i) {
+                continue;
+            }
+            match fs::remove_file(path) {
+                Ok(()) => {
+                    if let Some(parent) = path.parent() {
+                        dirs.insert(parent);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => failures.push(io_error("удалить", path, e).0),
+            }
+        }
+        // remove_dir удаляет только пустые каталоги.
+        for dir in dirs.into_iter().rev() {
             if dir == self.save_path {
                 continue;
             }
-            let empty = fs::read_dir(&dir)
-                .map(|mut entries| entries.next().is_none())
-                .unwrap_or(false);
-            if empty {
-                let _ = fs::remove_dir(&dir);
+            if let Err(e) = fs::remove_dir(dir)
+                && !matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                )
+            {
+                failures.push(io_error("удалить каталог", dir, e).0);
             }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(StorageError(failures.join("\n")))
         }
     }
 }
 
 /// Проверка кусков на диске (вызывать в рабочем потоке).
-/// `bitfield` — ранее сохранённое состояние (может быть None); `wanted_mask` —
-/// куски, которые качаем (None = все), остальные не проверяются.
-/// → карта готовности.
-#[allow(clippy::too_many_arguments)]
+/// Проверяет содержимое всех выбранных кусков независимо от сохранённой карты.
 pub fn recheck(
     meta: &TorrentMeta,
     storage: &Storage,
-    bitfield: Option<&[u8]>,
     wanted_mask: Option<&[u8]>,
     mut progress_cb: impl FnMut(usize, usize),
 ) -> Result<Bitfield, StorageError> {
     let n = meta.num_pieces;
-    let saved = bitfield.map(Bitfield::from_bytes);
     let wanted = wanted_mask.map(Bitfield::from_bytes);
     let mut result = Bitfield::new(n.div_ceil(8));
-    let skip_full = bitfield.is_some() && storage.files_exist_with_size();
     for p in 0..n {
         if wanted.as_ref().is_some_and(|w| !w.get(p)) {
             continue; // кусок исключённых файлов — не нужен и не проверяется
-        }
-        if skip_full && saved.as_ref().is_some_and(|s| s.get(p)) {
-            result.set(p);
-            continue;
-        }
-        // не хэшируем отсутствующие файлы
-        if meta.piece_size(p) > 0 {
-            let (path, _, _) = storage
-                .file_at(p as u64 * meta.piece_length)
-                .ok_or_else(|| StorageError("чтение за пределами файлов".into()))?;
-            if !path.exists() || file_len(path) == 0 {
-                if p % 32 == 0 {
-                    progress_cb(p + 1, n);
-                }
-                continue;
-            }
         }
         if storage.verify_piece(p as u32)? {
             result.set(p);
@@ -343,9 +359,9 @@ impl StateStore {
         &self,
         info_hash_hex: &str,
         bitfield: &[u8],
-        meta: &TorrentMeta,
+        storage: &Storage,
     ) -> Result<(), StorageError> {
-        let data = serde_json::json!({ "files": files_json(meta), "bitfield": to_hex(bitfield) });
+        let data = serde_json::json!({ "files": files_json(&storage.meta), "disk": storage.disk_state(), "bitfield": to_hex(bitfield) });
         let tmp = self.path_for(info_hash_hex).with_extension("tmp");
         fs::write(&tmp, data.to_string())
             .map_err(|e| StorageError(format!("не записать {}: {e}", tmp.display())))?;
@@ -365,11 +381,14 @@ impl StateStore {
     }
 
     /// → сохранённая карта готовности; None, если записи нет или она от другого набора файлов.
-    pub fn load(&self, info_hash_hex: &str, meta: &TorrentMeta) -> Option<Vec<u8>> {
+    pub fn load(&self, info_hash_hex: &str, storage: &Storage) -> Option<Vec<u8>> {
+        let meta = &storage.meta;
         let text = fs::read(self.path_for(info_hash_hex)).ok()?;
         let data: serde_json::Value = serde_json::from_slice(&text).ok()?;
         let bitfield = from_hex(data.get("bitfield")?.as_str()?)?;
-        if data.get("files") != Some(&files_json(meta)) {
+        if data.get("files") != Some(&files_json(meta))
+            || data.get("disk")? != &storage.disk_state()?
+        {
             return None;
         }
         if bitfield.len() != meta.num_pieces.div_ceil(8) {
@@ -378,8 +397,15 @@ impl StateStore {
         Some(bitfield)
     }
 
-    pub fn remove(&self, info_hash_hex: &str) {
-        let _ = fs::remove_file(self.path_for(info_hash_hex));
+    pub fn remove(&self, info_hash_hex: &str) -> io::Result<()> {
+        remove_if_present(&self.path_for(info_hash_hex))
+    }
+}
+
+pub(crate) fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -624,34 +650,33 @@ mod tests {
         let storage = Storage::new(&dir.0, meta.clone(), []);
         let mut progress = Vec::new();
         assert_eq!(
-            recheck(&meta, &storage, None, None, |d, t| progress.push((d, t)))
+            recheck(&meta, &storage, None, |d, t| progress.push((d, t)))
                 .unwrap()
                 .as_bytes(),
             &[0]
         );
         assert_eq!(progress, vec![(1, 3), (3, 3)]);
         storage.write(0, &data[..8]).unwrap();
-        let bf = recheck(&meta, &storage, None, None, |_, _| {}).unwrap();
+        let bf = recheck(&meta, &storage, None, |_, _| {}).unwrap();
         assert_eq!(bf.as_bytes(), &[0b1100_0000]);
         assert_eq!(storage.read(0, 2).unwrap(), &data[..2]);
         assert_eq!(
-            recheck(&meta, &storage, None, Some(&[0b0100_0000]), |_, _| {})
+            recheck(&meta, &storage, Some(&[0b0100_0000]), |_, _| {})
                 .unwrap()
                 .as_bytes(),
             &[0b0100_0000]
         );
         assert_eq!(
-            recheck(&meta, &storage, None, Some(&[0]), |_, _| {})
+            recheck(&meta, &storage, Some(&[0]), |_, _| {})
                 .unwrap()
                 .as_bytes(),
             &[0]
         );
-        // все файлы на месте с точными размерами и есть сохранённая карта — куски не перехэшируются
+        // все файлы на месте с точными размерами
         storage.write(8, &data[8..]).unwrap();
         assert!(storage.files_exist_with_size());
-        let saved = [0b1111_1110u8];
         assert_eq!(
-            recheck(&meta, &storage, Some(&saved), None, |_, _| {})
+            recheck(&meta, &storage, None, |_, _| {})
                 .unwrap()
                 .as_bytes(),
             &[0b1110_0000]
@@ -659,19 +684,19 @@ mod tests {
         // размеры не сошлись — сохранённой карте не верим
         fs::write(&storage.files[0].0, &data[..5]).unwrap();
         assert_eq!(
-            recheck(&meta, &storage, Some(&saved), None, |_, _| {})
+            recheck(&meta, &storage, None, |_, _| {})
                 .unwrap()
                 .as_bytes(),
             &[0b1000_0000]
         );
-        // пропущенные файлы не считаются препятствием
+        // проверка без маски учитывает и неполные файлы
         let storage = Storage::new(&dir.0, meta.clone(), [0]);
         assert!(storage.files_exist_with_size());
         assert_eq!(
-            recheck(&meta, &storage, Some(&saved), None, |_, _| {})
+            recheck(&meta, &storage, None, |_, _| {})
                 .unwrap()
                 .as_bytes(),
-            &[0b1110_0000]
+            &[0b1000_0000]
         );
     }
 
@@ -708,7 +733,7 @@ mod tests {
         storage.write(0, &[1, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap();
         let root = dir.0.join("pack");
         assert!(root.join("sub/deep/a.bin").exists() && root.join("c.bin").exists());
-        storage.delete_files();
+        storage.delete_files().unwrap();
         assert!(
             !root.join("c.bin").exists()
                 && !root.join("sub/b.bin").exists()
@@ -717,40 +742,42 @@ mod tests {
         assert!(!root.join("sub/deep").exists());
         assert!(!root.join("sub").exists());
         // после close() файлы можно удалить/переименовать из другого процесса
-        storage.delete_files();
-        storage.delete_files();
+        storage.delete_files().unwrap();
+        storage.delete_files().unwrap();
     }
 
     #[test]
     fn state_store_roundtrip() {
         let dir = TempDir::new("storage-state");
-        let (meta, _data) = flat_meta("x.bin", 4, 3);
+        let (meta, data) = flat_meta("x.bin", 4, 3);
+        let storage = Storage::new(&dir.0, meta, []);
+        storage.write(0, &data).unwrap();
         let store = StateStore::new(&dir.0).unwrap();
         let hex = "0707070707070707070707070707070707070707";
         assert_eq!(
             store.path_for(hex),
             dir.0.join("pieces").join(format!("{hex}.json"))
         );
-        assert_eq!(store.load(hex, &meta), None);
-        store.save(hex, &[0b1010_0000], &meta).unwrap();
-        assert_eq!(store.load(hex, &meta), Some(vec![0b1010_0000]));
-        store.save(hex, &[0b1110_0000], &meta).unwrap();
-        assert_eq!(store.load(hex, &meta), Some(vec![0b1110_0000]));
-        store.save(hex, &[0b1010_0000], &meta).unwrap();
-        // формат общий с Python-версией: читаем что записали их инструментами
+        assert_eq!(store.load(hex, &storage), None);
+        store.save(hex, &[0b1010_0000], &storage).unwrap();
+        assert_eq!(store.load(hex, &storage), Some(vec![0b1010_0000]));
+        store.save(hex, &[0b1110_0000], &storage).unwrap();
+        assert_eq!(store.load(hex, &storage), Some(vec![0b1110_0000]));
+        store.save(hex, &[0b1010_0000], &storage).unwrap();
+        // сохраняем исходные поля формата
         let text = fs::read_to_string(store.path_for(hex)).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json["files"], serde_json::json!([["x.bin", 12]]));
         assert_eq!(json["bitfield"], "a0");
         // чужой набор файлов, другая длина карты, мусор — как отсутствие записи
         let (other, _) = flat_meta("y.bin", 4, 3);
-        assert_eq!(store.load(hex, &other), None);
-        store.save(hex, &[0, 1], &meta).unwrap();
-        assert_eq!(store.load(hex, &meta), None);
+        assert_eq!(store.load(hex, &Storage::new(&dir.0, other, [])), None);
+        store.save(hex, &[0, 1], &storage).unwrap();
+        assert_eq!(store.load(hex, &storage), None);
         fs::write(store.path_for(hex), "not json").unwrap();
-        assert_eq!(store.load(hex, &meta), None);
-        store.remove(hex);
+        assert_eq!(store.load(hex, &storage), None);
+        store.remove(hex).unwrap();
         assert!(!store.path_for(hex).exists());
-        store.remove(hex);
+        store.remove(hex).unwrap();
     }
 }
